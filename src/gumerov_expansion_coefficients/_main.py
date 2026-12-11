@@ -1,14 +1,18 @@
 # https://github.com/search?q=gumerov+translation+language%3APython&type=code&l=Python
+from importlib import import_module
 from math import prod, sqrt
-from typing import Any
+from typing import Any, cast
 
 import numba
+import numpy as np
 from array_api._2024_12 import Array
 from array_api_compat import array_namespace
 from numba import complex64, complex128, float32, float64, jit, prange
-from numba.cuda.cudadrv.error import CudaSupportError
 
 from gumerov_expansion_coefficients._elementary_solutions import RS_all, idx_all, minus_1_power
+
+_CUDA_THREADS = 128
+_CUDA_CACHE: list[tuple[Any, Any, Any]] = []
 
 # Gumerov's notation
 # E^m_n = sum_{m'n'} (E|F)^{m' m}_{n' n} F^{m'}_{n'}
@@ -209,12 +213,137 @@ for dtype_f, dtype_c in ((float32, complex64), (float64, complex128)):
         *_numba_args, target="parallel", cache=True
     )(_translational_coefficients_all)
 
-    try:
-        _translational_coefficients_all_impl[("cuda", dtype_c)] = numba.guvectorize(
-            *_numba_args, target="cuda"
-        )(_translational_coefficients_all)
-    except CudaSupportError:
-        _translational_coefficients_all_impl[("cuda", dtype_c)] = None
+
+def _build_cuda_kernel(cuda: Any, dtype_f: Any) -> Any:
+    @cuda.jit(device=True)
+    def idx_d(n: int, m: int) -> int:
+        r = m % (2 * n + 1)
+        if r < 0:
+            r += 2 * n + 1
+        return n * n + r
+
+    @cuda.jit(device=True)
+    def m1pow_d(x: int) -> int:
+        return 1 if (x & 1) == 0 else -1
+
+    @cuda.jit(device=True)
+    def a_d(n: int, m: int) -> Any:
+        m_abs = -m if m < 0 else m
+        if m_abs > n:
+            return dtype_f(0)
+        return sqrt(dtype_f((n + m_abs + 1) * (n - m_abs + 1)) / dtype_f((2 * n + 1) * (2 * n + 3)))
+
+    @cuda.jit(device=True)
+    def b_d(n: int, m: int) -> Any:
+        m_abs = -m if m < 0 else m
+        if m_abs > n:
+            return dtype_f(0)
+        tmp = sqrt(dtype_f((n - m - 1) * (n - m)) / dtype_f((2 * n - 1) * (2 * n + 1)))
+        return tmp if m >= 0 else -tmp
+
+    @cuda.jit(device=True)
+    def fill_recurrence(
+        ret: Any,
+        row: int,
+        n_end: int,
+        m1: int,
+        m2: int,
+        mlarger: int,
+        n_iter: int,
+        swap: bool,
+    ) -> None:
+        m1abs = -m1 if m1 < 0 else m1
+        m2abs = -m2 if m2 < 0 else m2
+        for i in range(n_iter):
+            n2 = i + m2abs
+            a_n2_m2 = a_d(n2, m2)
+            a_n2m1_m2 = a_d(n2 - 1, m2) if i > 0 else dtype_f(0)
+            for n1 in range(m1abs + i + 1, 2 * n_end - mlarger - i - 2):
+                i_n1 = idx_d(n1, m1)
+                i_n1p = idx_d(n1 + 1, m1)
+                i_n1m = idx_d(n1 - 1, m1)
+                i_n2 = idx_d(n2, m2)
+                i_n2p = idx_d(n2 + 1, m2)
+                if swap:
+                    tmp = (
+                        -a_d(n1, m1) * ret[row, i_n2, i_n1p]
+                        + a_d(n1 - 1, m1) * ret[row, i_n2, i_n1m]
+                    )
+                    if i > 0:
+                        tmp += a_n2m1_m2 * ret[row, idx_d(n2 - 1, m2), i_n1]
+                    ret[row, i_n2p, i_n1] = tmp / a_n2_m2
+                else:
+                    tmp = (
+                        -a_d(n1, m1) * ret[row, i_n1p, i_n2]
+                        + a_d(n1 - 1, m1) * ret[row, i_n1m, i_n2]
+                    )
+                    if i > 0:
+                        tmp += a_n2m1_m2 * ret[row, i_n1, idx_d(n2 - 1, m2)]
+                    ret[row, i_n1, i_n2p] = tmp / a_n2_m2
+
+    @cuda.jit
+    def kernel(init: Any, ret: Any, n_end: int) -> None:
+        row = cuda.grid(1)
+        if row >= init.shape[0]:
+            return
+        for nd in range(2 * n_end - 1):
+            for md in range(-nd, nd + 1):
+                ret[row, idx_d(nd, md), 0] = init[row, idx_d(nd, md)]
+
+        for m in range(2 * n_end - 2):
+            n = -m if m < 0 else m
+            i_nm = idx_d(n, m)
+            i_np_mp = idx_d(n + 1, m + 1)
+            denom = b_d(n + 1, -m - 1)
+            for nd in range(2 * n_end - n - 2):
+                for md in range(-nd, nd + 1):
+                    tmp = -b_d(nd + 1, md - 1) * ret[row, idx_d(nd + 1, md - 1), i_nm]
+                    if abs(md - 1) <= nd - 1:
+                        tmp += b_d(nd, -md) * ret[row, idx_d(nd - 1, md - 1), i_nm]
+                    ret[row, idx_d(nd, md), i_np_mp] = tmp / denom
+
+        for m_pos in range(2 * n_end - 2):
+            m = -m_pos
+            n = m_pos
+            i_nm = idx_d(n, m)
+            i_np_mm = idx_d(n + 1, m - 1)
+            denom = b_d(n + 1, m - 1)
+            for nd in range(2 * n_end - n - 2):
+                for md in range(-nd, nd + 1):
+                    tmp = b_d(nd, md) * ret[row, idx_d(nd - 1, md + 1), i_nm]
+                    if abs(md + 1) <= nd + 1:
+                        tmp -= b_d(nd + 1, -md - 1) * ret[row, idx_d(nd + 1, md + 1), i_nm]
+                    ret[row, idx_d(nd, md), i_np_mm] = tmp / denom
+
+        for m in range(-2 * n_end + 2, 2 * n_end - 1):
+            n = -m if m < 0 else m
+            i_nm = idx_d(n, m)
+            i_n_mm = idx_d(n, -m)
+            for nd in range(2 * n_end - 1):
+                sign = dtype_f(m1pow_d(n + nd))
+                for md in range(-nd, nd + 1):
+                    ret[row, i_nm, idx_d(nd, md)] = sign * ret[row, idx_d(nd, -md), i_n_mm]
+
+        for m in range(-n_end + 1, n_end):
+            mabs = -m if m < 0 else m
+            for md in range(-n_end + 1, n_end):
+                mdabs = -md if md < 0 else md
+                mlarger = mabs if mabs > mdabs else mdabs
+                n_iter = n_end - mlarger - 1
+                fill_recurrence(ret, row, n_end, md, m, mlarger, n_iter, True)
+                fill_recurrence(ret, row, n_end, m, md, mlarger, n_iter, False)
+
+    return kernel
+
+
+def _get_cuda() -> tuple[Any, Any, Any]:
+    if _CUDA_CACHE:
+        return _CUDA_CACHE[0]
+    cuda = cast("Any", import_module("numba_cuda_mlir.cuda"))
+    _CUDA_CACHE.append(
+        (cuda, _build_cuda_kernel(cuda, np.float32), _build_cuda_kernel(cuda, np.float64))
+    )
+    return _CUDA_CACHE[0]
 
 
 def translational_coefficients_all(
@@ -244,15 +373,29 @@ def translational_coefficients_all(
         dtype=dtype,
         device=device,
     )
-    _translational_coefficients_all_impl[
-        (
-            "cuda" if "cuda" in str(device) else "parallel",
-            complex128 if dtype == xp.complex128 else complex64,
+    init_2d = xp.reshape(translational_coefficients_sectorial_init, (prod(shape), -1))
+    if "cuda" in str(device).lower():
+        if hasattr(init_2d, "contiguous"):
+            init_2d = init_2d.contiguous()
+        cuda, kernel_c64, kernel_c128 = _get_cuda()
+        kernel = kernel_c128 if dtype == xp.complex128 else kernel_c64
+        batch_size = init_2d.shape[0]
+        if batch_size > 0:
+            blocks = (batch_size + _CUDA_THREADS - 1) // _CUDA_THREADS
+            kernel[blocks, _CUDA_THREADS](
+                cuda.as_cuda_array(init_2d), cuda.as_cuda_array(ret), np.int64(n_end)
+            )
+            cuda.synchronize()
+    else:
+        _translational_coefficients_all_impl[
+            (
+                "parallel",
+                complex128 if dtype == xp.complex128 else complex64,
+            )
+        ](
+            init_2d,
+            ret,
         )
-    ](
-        translational_coefficients_sectorial_init,
-        ret,
-    )
     ret = xp.asarray(
         ret,
         dtype=dtype,

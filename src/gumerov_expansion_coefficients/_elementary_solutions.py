@@ -6,7 +6,8 @@ from array_api._2024_12 import Array, ArrayNamespace
 from array_api_compat import array_namespace, to_device
 from array_api_compat import numpy as np
 from array_api_negative_index import arange_asymmetric
-from scipy.special import sph_harm_y_all, spherical_jn, spherical_yn
+from numba_bessel import hankel1_all, jv_all
+from scipy.special import sph_harm_y_all
 
 
 def idx_all(n_end: int, /, xp: ArrayNamespace, dtype: Any, device: Any) -> tuple[Array, Array]:
@@ -93,15 +94,23 @@ def RS_all(
     elif dtype == xp.float64:
         dtype = xp.complex128
     n, m = idx_all(n_end, xp=xp, dtype=xp.int32, device="cpu")
-    kr = to_device(kr, "cpu")
+    kr64 = xp.astype(kr, xp.result_type(kr, xp.float64))
+    scale = xp.sqrt(xp.pi / (2 * kr64))[..., None]
+    radial = (
+        hankel1_all(0.5, kr64, n_end=n_end)
+        if type == "singular"
+        else jv_all(0.5, kr64, n_end=n_end)
+    )
+    radial = scale * radial
+    if type == "regular":
+        zero_val = xp.asarray([1] + [0] * (n_end - 1), dtype=radial.dtype, device=device)
+        radial = xp.where(kr64[..., None] == 0, zero_val, radial)
+    radial = to_device(radial, "cpu")[..., n]
     theta = to_device(theta, "cpu")
     phi = to_device(phi, "cpu")
-    tmp = spherical_jn(n, kr[..., None])
-    if type == "singular":
-        tmp = tmp + 1j * spherical_yn(n, kr[..., None])
     return xp.asarray(
         minus_1_power((xp.abs(m) - m) // 2)
-        * tmp
+        * radial
         * np.moveaxis(sph_harm_y_all(n_end - 1, n_end - 1, theta, phi)[n, m, ...], 0, -1),
         dtype=dtype,
         device=device,
