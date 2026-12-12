@@ -8,10 +8,12 @@ from array_api_compat import array_namespace
 from array_api_compat import numpy as np
 from array_api_negative_index import arange_asymmetric
 
-from gumerov_expansion_coefficients._elementary_solutions import RS_all, idx_all, minus_1_power
 from gumerov_expansion_coefficients._main import (
+    RS_all,
     idx,
+    idx_all,
     idx_i,
+    minus_1_power,
     ndim_harm,
     translational_coefficients,
     translational_coefficients_sectorial_init,

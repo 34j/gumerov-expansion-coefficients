@@ -31,7 +31,6 @@ dependencies = [
   "array-api-negative-index>=1.0.0",
   "numba>=0.60.0",
   "numba-bessel>=2.1",
-  "scipy>=1.13.1",
   "types-array-api>=1.1.5",
 ]
 
